@@ -43,11 +43,15 @@ impl EpicInstallation {
     /// « Ginger » pour Cyberpunk 2077) : le nom du dossier d'installation est
     /// plus parlant (« Fortnite », « GTAV », « Cyberpunk2077 »).
     pub fn display_name(&self) -> String {
-        self.install_directory
-            .file_name()
-            .and_then(|value| value.to_str())
+        // Découpe sur `\` ET `/` : le chemin vient d'un fichier Epic Windows,
+        // `Path::file_name` ne connaît pas `\` hors Windows.
+        let directory = self.install_directory.to_string_lossy();
+        directory
+            .trim_end_matches(['\\', '/'])
+            .rsplit(['\\', '/'])
+            .next()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !value.ends_with(':'))
             .unwrap_or(&self.app_name)
             .to_string()
     }

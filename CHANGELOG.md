@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [1.157.1] - 2026-12-06
+
+Correctif Fortnite : le profil visuel reste appliqué pendant toute la partie.
+
+### Fixed
+
+- **Fortnite — profil visuel coupé au démarrage du jeu** : ZAILON prenait l’amorce anti-triche (`FortniteClient-Win64-Shipping_EAC_EOS.exe`) pour le jeu, puis ne reconnaissait pas le vrai client dont Easy Anti-Cheat masque le chemin. La session se terminait au bout de quelques secondes et l’écran était restauré. L’amorce est maintenant traitée comme une étape de lancement, le vrai client est reconnu par son nom exact (uniquement pour les jeux qui le déclarent, comme Fortnite), et une ancienne détection erronée apprise par la version précédente est ignorée.
+- **Session de jeu qui repassait « en attente »** : la fermeture tardive d’un launcher (relais Epic, Steam…) après le démarrage du jeu ne fait plus repasser une session « En cours » en attente.
+
 ## [1.157.0] - 2026-12-06
 
 **Fortnite & Epic** : ZAILON retrouve les jeux du nouveau launcher Epic, lance Fortnite depuis Epic Games et applique le profil visuel une fois le jeu démarré, saturation comprise. Cette version regroupe aussi l’assistant mods unifié et les réparations Cyberpunk 2077.

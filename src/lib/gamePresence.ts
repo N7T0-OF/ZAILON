@@ -36,6 +36,13 @@ export function shouldScanExternalGame(
  * #36) — le nom appris donne un score fort, même si l'exécutable a changé. */
 export function presenceRequestFor(game: Game, reattachContext: boolean, learned?: LearnedProcessSignature[], steamRunning = false): GamePresenceRequest {
   const adapter = adapterFor(game)
+  // Une signature apprise qui désigne un launcher/amorce connu (ex. l'amorce
+  // EAC de Fortnite apprise par une version précédente) est ignorée : elle
+  // ferait passer une étape intermédiaire pour le jeu final.
+  const launcherNames = new Set([adapter.launcherExecutable, ...(adapter.launcherExecutableCandidates ?? [])]
+    .filter((name): name is string => Boolean(name))
+    .map(name => name.toLocaleLowerCase()))
+  const usableLearned = (learned ?? []).filter(signature => !launcherNames.has(signature.filename.toLocaleLowerCase()))
   return {
     gameId: game.id,
     installRoot: game.installDirectory,
@@ -43,9 +50,10 @@ export function presenceRequestFor(game: Game, reattachContext: boolean, learned
     launcherExecutableCandidates: adapter.launcherExecutableCandidates ?? [],
     gameExecutableCandidates: adapter.gameExecutableCandidates,
     reattachContext,
-    learnedSignatures: learned?.length ? learned : undefined,
+    learnedSignatures: usableLearned.length ? usableLearned : undefined,
     steamRunning,
     gamePathPatterns: adapter.relativePathPatterns ?? [],
+    finalProcessPathHidden: adapter.finalProcessPathHidden ?? false,
   }
 }
 

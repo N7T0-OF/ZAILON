@@ -63,6 +63,12 @@ pub struct GamePresenceRequest {
     /// l'exécutable n'est plus requis (spec UAC §6).
     #[serde(default)]
     pub game_path_patterns: Vec<String>,
+    /// Le processus final est protégé par un anti-triche (ex. Fortnite + EAC) :
+    /// Windows refuse de révéler son chemin. Le nom EXACT d'un exécutable final
+    /// connu remplace alors la preuve « sous l'installation » (+40). Jamais
+    /// appliqué quand le chemin est lisible (la règle -50 hors installation reste).
+    #[serde(default)]
+    pub final_process_path_hidden: bool,
 }
 
 /// Processus candidat observé sur le système.
@@ -137,6 +143,18 @@ pub fn score_process(candidate: &ProcessCandidate, request: &GamePresenceRequest
         if !root.is_empty() && path_under(root, &candidate.executable_path) {
             score += 40;
         }
+    }
+
+    // +40 : processus final protégé (chemin masqué par l'anti-triche) dont le
+    // nom correspond exactement à un exécutable final déclaré par l'adaptateur.
+    if request.final_process_path_hidden
+        && candidate.executable_path.is_empty()
+        && request
+            .game_executable_candidates
+            .iter()
+            .any(|candidate_name| name == candidate_name.to_lowercase())
+    {
+        score += 40;
     }
 
     // +25 : le nom correspond à un exécutable final connu.
@@ -392,6 +410,7 @@ mod tests {
             learned_signatures: Vec::new(),
             steam_running: false,
             game_path_patterns: vec![],
+            final_process_path_hidden: false,
         }
     }
 
@@ -583,5 +602,92 @@ mod tests {
         let results = detect_games(&[launcher, game], &[nte_request(true)]);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].process_name, "HT-Win64-Shipping.exe");
+    }
+
+    fn fortnite_request(reattach_context: bool) -> GamePresenceRequest {
+        GamePresenceRequest {
+            game_id: "fortnite".to_string(),
+            install_root: Some("G:/Jeux/Fortnite".to_string()),
+            launcher_executable: Some("FortniteLauncher.exe".to_string()),
+            launcher_executable_candidates: vec![
+                "FortniteLauncher.exe".to_string(),
+                "FortniteBootstrapper.exe".to_string(),
+                "FortniteClient-Win64-Shipping_EAC_EOS.exe".to_string(),
+            ],
+            game_executable_candidates: vec!["FortniteClient-Win64-Shipping.exe".to_string()],
+            reattach_context,
+            learned_signatures: Vec::new(),
+            steam_running: false,
+            game_path_patterns: vec![],
+            final_process_path_hidden: true,
+        }
+    }
+
+    /// Chaîne réelle observée : Bootstrapper → FortniteLauncher → amorce EAC
+    /// (chemin lisible) → FortniteClient-Win64-Shipping.exe (chemin masqué par EAC).
+    fn fortnite_chain() -> Vec<ProcessCandidate> {
+        let bin = "G:/Jeux/Fortnite/FortniteGame/Binaries/Win64/";
+        vec![
+            candidate(
+                "FortniteBootstrapper.exe",
+                &format!("{bin}FortniteBootstrapper.exe"),
+            ),
+            candidate(
+                "FortniteLauncher.exe",
+                &format!("{bin}FortniteLauncher.exe"),
+            ),
+            candidate(
+                "FortniteClient-Win64-Shipping_EAC_EOS.exe",
+                &format!("{bin}FortniteClient-Win64-Shipping_EAC_EOS.exe"),
+            ),
+            candidate("FortniteClient-Win64-Shipping.exe", ""),
+        ]
+    }
+
+    #[test]
+    fn fortnite_hidden_final_process_is_attached_not_the_eac_bootstrap() {
+        let results = detect_games(&fortnite_chain(), &[fortnite_request(true)]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].process_name, "FortniteClient-Win64-Shipping.exe");
+        // 40 (chemin masqué + nom exact) + 25 (candidat) + 20 (contexte) = 85.
+        assert_eq!(results[0].score, 85);
+        assert!(!results[0].is_launcher_process);
+    }
+
+    #[test]
+    fn fortnite_eac_bootstrap_alone_never_reaches_auto_attach() {
+        let chain = fortnite_chain();
+        let bootstrap_only = &chain[..3];
+        let results = detect_games(bootstrap_only, &[fortnite_request(true)]);
+        assert!(results
+            .iter()
+            .all(|result| result.score < 80 && result.is_launcher_process));
+    }
+
+    #[test]
+    fn running_fortnite_stays_present_with_its_learned_name() {
+        let mut request = fortnite_request(false);
+        request.learned_signatures = vec![LearnedProcessSignature {
+            filename: "FortniteClient-Win64-Shipping.exe".to_string(),
+            relative_path: None,
+            publisher: None,
+        }];
+        let results = detect_games(&fortnite_chain(), &[request]);
+        // 40 + 25 + 25 (signature apprise) = 90 ≥ 80 : la session reste « En cours ».
+        assert_eq!(results[0].score, 90);
+        assert!(!results[0].is_launcher_process);
+    }
+
+    #[test]
+    fn hidden_path_bonus_is_never_granted_without_opt_in_or_with_a_readable_path() {
+        let mut request = fortnite_request(true);
+        request.final_process_path_hidden = false;
+        let hidden = candidate("FortniteClient-Win64-Shipping.exe", "");
+        assert_eq!(score_process(&hidden, &request), 45);
+        let elsewhere = candidate(
+            "FortniteClient-Win64-Shipping.exe",
+            "C:/Other/FortniteClient-Win64-Shipping.exe",
+        );
+        assert!(score_process(&elsewhere, &fortnite_request(true)) < 50);
     }
 }

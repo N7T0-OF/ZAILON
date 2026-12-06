@@ -991,6 +991,8 @@ export interface GamePresenceRequest {
    * `Client/WindowsNoEditor/HT/Binaries/Win64` pour NTE) → +50 : le nom de
    * l'exécutable n'est plus requis (spec UAC §6). */
   gamePathPatterns?: string[]
+  /** Processus final au chemin masqué par l'anti-triche : nom exact = preuve. */
+  finalProcessPathHidden?: boolean
 }
 
 /** Signature de processus apprise par installation (cache versionné). */

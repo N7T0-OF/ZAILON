@@ -156,3 +156,24 @@ test('requête fenêtre : motifs appris transmis tels quels', () => {
   const request = windowRequestFor(g, false)
   assert.deepEqual(request.titlePatterns, ['neverness', 'nte'])
 })
+
+test('Fortnite : le client Shipping est le jeu final, les amorces EAC sont des launchers', () => {
+  const g = game('Fortnite', 'G:/Jeux/Fortnite')
+  const request = presenceRequestFor(g, true)
+  assert.deepEqual(request.gameExecutableCandidates, ['FortniteClient-Win64-Shipping.exe'])
+  assert.ok(request.launcherExecutableCandidates?.includes('FortniteClient-Win64-Shipping_EAC_EOS.exe'))
+  assert.equal(request.finalProcessPathHidden, true)
+})
+
+test('signature apprise désignant une amorce/launcher : ignorée', () => {
+  const g = game('Fortnite', 'G:/Jeux/Fortnite')
+  const stale = presenceRequestFor(g, false, [{ filename: 'FortniteClient-Win64-Shipping_EAC_EOS.exe', relativePath: 'FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping_EAC_EOS.exe' }])
+  assert.equal(stale.learnedSignatures, undefined)
+  const real = presenceRequestFor(g, false, [{ filename: 'FortniteClient-Win64-Shipping.exe' }])
+  assert.equal(real.learnedSignatures?.[0].filename, 'FortniteClient-Win64-Shipping.exe')
+})
+
+test('jeu sans anti-triche déclaré : aucun bonus de chemin masqué', () => {
+  const g = game('Cyberpunk 2077', 'C:/Games/Cyberpunk 2077')
+  assert.equal(presenceRequestFor(g, true).finalProcessPathHidden, false)
+})

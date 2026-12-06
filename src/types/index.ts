@@ -474,6 +474,10 @@ export interface GameLaunchAdapter {
    * « Chaîne incomplète ». Le launcher n'est PAS le processus final. */
   launcherExecutableCandidates?: string[]
   gameExecutableCandidates: string[]
+  /** Processus final protégé par un anti-triche (ex. Fortnite + EAC) : Windows
+   * masque son chemin, le nom exact d'un exécutable final remplace alors la
+   * preuve « sous l'installation ». */
+  finalProcessPathHidden?: boolean
   reattachWindowSeconds: number
   endGraceSeconds: number
   launchChainStages: string[]

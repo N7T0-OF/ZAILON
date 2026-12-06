@@ -71,16 +71,22 @@ const FIVEM_ADAPTER: GameLaunchAdapter = {
 const FORTNITE_ADAPTER: GameLaunchAdapter = {
   launchBehavior: 'ExternalLauncher',
   launcherExecutable: 'FortniteLauncher.exe',
-  launcherExecutableCandidates: ['FortniteLauncher.exe', 'FortniteBootstrapper.exe', 'EpicGamesLauncher.exe'],
-  gameExecutableCandidates: [
-    'FortniteClient-Win64-Shipping.exe',
+  // Les variantes `_EAC_EOS` / `_EAC` / `_BE` sont les AMORCES anti-triche :
+  // elles démarrent le vrai client puis peuvent se fermer — jamais le jeu final.
+  launcherExecutableCandidates: [
+    'FortniteLauncher.exe',
+    'FortniteBootstrapper.exe',
+    'EpicGamesLauncher.exe',
     'FortniteClient-Win64-Shipping_EAC_EOS.exe',
     'FortniteClient-Win64-Shipping_EAC.exe',
     'FortniteClient-Win64-Shipping_BE.exe',
   ],
+  gameExecutableCandidates: ['FortniteClient-Win64-Shipping.exe'],
+  // EAC masque le chemin du client : le nom exact remplace la preuve de dossier.
+  finalProcessPathHidden: true,
   reattachWindowSeconds: 240,
   endGraceSeconds: 10,
-  launchChainStages: ['Epic', 'FortniteLauncher', 'Game'],
+  launchChainStages: ['Epic', 'FortniteLauncher', 'EAC', 'Game'],
 }
 
 export function defaultAdapterFor(name: string): GameLaunchAdapter {

@@ -355,9 +355,10 @@ export default function App() {
       // Apprentissage des signatures (spec NTE §7 / #36) : un processus final
       // confirmé (score ≥ 80) devient la référence de détection — au prochain
       // lancement, même exe renommé par une mise à jour du jeu.
-      const learnFromPresence = (results: Array<{ gameId: string; score: number; processName?: string; processPath?: string }>) => {
+      const learnFromPresence = (results: Array<{ gameId: string; score: number; processName?: string; processPath?: string; isLauncherProcess?: boolean }>) => {
         for (const result of results) {
-          if (result.score < AUTO_ATTACH_THRESHOLD || !result.processName) continue
+          // Un launcher/amorce (ex. amorce EAC) n'est jamais appris comme jeu final.
+          if (result.score < AUTO_ATTACH_THRESHOLD || !result.processName || result.isLauncherProcess) continue
           const game = useStore.getState().games.find(item => item.id === result.gameId)
           const root = game?.installDirectory
           const relative = root && result.processPath?.toLowerCase().startsWith(root.toLowerCase())

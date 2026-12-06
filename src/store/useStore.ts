@@ -2393,8 +2393,20 @@ export const useStore = create<Store>()(persist((set, get) => ({
     const game = state.games.find(item => item.id === gameId)
     const session = state.gameSessions.find(item => item.gameId === gameId && item.state !== 'Ended' && item.state !== 'Failed')
     if (!game || !session) return
-    const adapter = adapterFor(game)
     const now = Date.now()
+    // Le jeu final est déjà détecté (ex. le relais Epic se ferme après le
+    // démarrage de Fortnite) : la sortie tardive du launcher ne doit jamais
+    // faire repasser la session « En cours » en attente (profil visuel coupé).
+    if (session.state === 'GameRunning') {
+      set(current => ({
+        gameSessions: current.gameSessions.map(item => item.id === session.id ? {
+          ...item,
+          timeline: [...item.timeline, { at: now, stage: 'LauncherExited', detail: processName ? `Launcher fermé après le démarrage du jeu (${processName})` : 'Launcher fermé après le démarrage du jeu' }],
+        } : item),
+      }))
+      return
+    }
+    const adapter = adapterFor(game)
     const reattachUntil = now + adapter.reattachWindowSeconds * 1000
     const expectsElevation = chainExpectsElevation(adapter)
     const nextState: GameSession['state'] = expectsElevation ? 'WaitingForElevation' : 'WaitingForGame'

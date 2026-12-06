@@ -942,6 +942,8 @@ export interface LaunchGameResult {
   conflictsResolved: number
   deploymentStatus: string
   diagnostics: string[]
+  /** `epic` : lancement confié au launcher Epic (le jeu sera détecté) ; `direct` sinon. */
+  launchedVia?: 'epic' | 'direct'
 }
 
 export interface DeploymentProgressEvent {
@@ -1123,6 +1125,10 @@ export const native = {
     import: (source: string) => desktopOnly<VisualProfile>('import_visual_profile', { source }),
     apply: (profileId: string, monitorId?: string) =>
       desktopOnly<VisualApplyResult>('apply_visual_profile', { profileId, monitorId }),
+    /** Application automatique liée à une session de jeu (jeu détecté) : jamais
+     * de compte à rebours qui restaurerait l’écran en pleine partie. */
+    applyForGame: (gameId: string, zailonProfileId: string) =>
+      desktopOnly<VisualApplyResult | null>('apply_game_visual_profile', { gameId, zailonProfileId }),
     preview: (profile: VisualProfile, monitorId?: string) =>
       desktopOnly<VisualApplyResult>('preview_visual_profile', { profile, monitorId }),
     confirm: (confirmationToken: string) =>
@@ -1351,11 +1357,11 @@ export const native = {
     status: () => desktopOnly<QuickPanelStatus>('quick_panel_status', {}),
   },
 
-  launchGame: (execPath: string, gameId: string, gameName: string, gameRoot: string, profileId: string, profileName: string, activeMods: number, enabledModIds: string[], conflictRules: Array<{ path: string; winnerModId: string }>, launcherBased: boolean, onProgress: (event: DeploymentProgressEvent) => void) => {
+  launchGame: (execPath: string, gameId: string, gameName: string, gameRoot: string, profileId: string, profileName: string, activeMods: number, enabledModIds: string[], conflictRules: Array<{ path: string; winnerModId: string }>, launcherBased: boolean, onProgress: (event: DeploymentProgressEvent) => void, epicLaunch = false) => {
     if (!isTauri()) return Promise.reject(new Error('Le lancement est uniquement disponible dans l’application ZAILON.'))
     const channel = new Channel<DeploymentProgressEvent>()
     channel.onmessage = onProgress
-    return invoke<LaunchGameResult>('launch_game', { execPath, gameId, gameName, gameRoot, profileId, profileName, activeMods, enabledModIds, conflictRules, launcherBased, onEvent: channel })
+    return invoke<LaunchGameResult>('launch_game', { execPath, gameId, gameName, gameRoot, profileId, profileName, activeMods, enabledModIds, conflictRules, launcherBased, epicLaunch, onEvent: channel })
   },
   /** Restaure tout déploiement temporaire restant d'un jeu (fin de session
    * explicite). Pour un jeu lancé via un launcher intermédiaire, le déploiement

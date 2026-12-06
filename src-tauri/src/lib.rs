@@ -23,6 +23,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 mod cyberpunk_fomod;
+mod epic_launcher;
 mod input_backends;
 mod open77;
 mod process_priority;
@@ -723,6 +724,8 @@ struct LaunchGameResult {
     conflicts_resolved: usize,
     deployment_status: String,
     diagnostics: Vec<String>,
+    /// `epic` quand le jeu a été confié au launcher Epic, `direct` sinon.
+    launched_via: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4150,6 +4153,33 @@ fn validate_external_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Ouvre une URI de launcher (`com.epicgames.launcher://…`) via le gestionnaire
+/// de protocole système. Interne uniquement : jamais exposé au frontend, appelé
+/// avec une URI construite à partir d'identifiants Epic validés
+/// (`epic_launcher::safe_component`). Retourne le processus relais.
+fn open_protocol_uri(uri: &str) -> std::io::Result<std::process::Child> {
+    if !uri.starts_with("com.epicgames.launcher://apps/") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "URI de launcher non autorisée.",
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", uri])
+            .spawn()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(uri).spawn()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(uri).spawn()
+    }
+}
+
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     validate_external_url(&url)?;
@@ -5373,7 +5403,7 @@ fn epic_manifest_root() -> Result<PathBuf, String> {
 }
 
 #[cfg(desktop)]
-fn scan_epic_games(full: bool) -> Result<Vec<DetectedGame>, String> {
+fn scan_legacy_epic_manifests(full: bool) -> Result<Vec<DetectedGame>, String> {
     let root = epic_manifest_root()?;
     let mut games = Vec::new();
     for entry in fs::read_dir(&root)
@@ -5473,6 +5503,103 @@ fn scan_epic_games(full: bool) -> Result<Vec<DetectedGame>, String> {
             publisher: None,
             detection_source: "Epic .item manifest".into(),
         });
+    }
+    games.sort_by_key(|game| game.name.to_ascii_lowercase());
+    Ok(games)
+}
+
+/// Jeux Epic : anciens manifestes `.item` + journal du launcher Epic par
+/// utilisateur (eglv2, `%LOCALAPPDATA%\com.epicgames.eglv2`). Le nouveau
+/// launcher n'écrit plus de manifestes dans `%PROGRAMDATA%` : sans cette
+/// seconde source, Fortnite et les autres jeux Epic récents restaient
+/// introuvables.
+#[cfg(desktop)]
+fn scan_epic_games(full: bool) -> Result<Vec<DetectedGame>, String> {
+    let (mut games, legacy_error) = match scan_legacy_epic_manifests(full) {
+        Ok(games) => (games, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let eglv2_present =
+        epic_launcher::eglv2_installations_path().is_some_and(|path| path.is_file());
+    let same_directory = |left: &str, right: &Path| {
+        let normalize = |value: &str| {
+            value
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase()
+        };
+        normalize(left) == normalize(&right.to_string_lossy())
+    };
+    for installation in epic_launcher::eglv2_installations() {
+        let install_directory = installation.install_directory.clone();
+        if !install_directory.is_dir()
+            || games
+                .iter()
+                .any(|game| same_directory(&game.install_directory, &install_directory))
+        {
+            continue;
+        }
+        let name = installation.display_name();
+        let launch_executable = installation
+            .launch_executable
+            .as_deref()
+            .map(|relative| install_directory.join(relative.replace('/', "\\")))
+            .filter(|path| path.is_file());
+        let mut candidates = launch_executable
+            .as_ref()
+            .map(|path| {
+                vec![DetectedExecutable {
+                    name: path
+                        .file_name()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or("Executable")
+                        .to_string(),
+                    path: path.to_string_lossy().to_string(),
+                    size_bytes: fs::metadata(path)
+                        .map(|metadata| metadata.len())
+                        .unwrap_or(0),
+                }]
+            })
+            .unwrap_or_default();
+        if full && candidates.is_empty() {
+            candidates = executable_candidates(&install_directory, &name)
+                .into_iter()
+                .take(20)
+                .collect();
+        }
+        let exec_path = candidates
+            .first()
+            .map(|candidate| candidate.path.clone())
+            .unwrap_or_default();
+        let needs_executable = exec_path.is_empty();
+        let mods_path = if needs_executable {
+            install_directory.join("Mods").to_string_lossy().to_string()
+        } else {
+            guess_mods_path(exec_path.clone())
+        };
+        games.push(DetectedGame {
+            name,
+            exec_path,
+            mods_path,
+            platform: "epic".into(),
+            provider: "Epic Games".into(),
+            provider_game_id: Some(installation.item_id.clone()),
+            install_directory: install_directory.to_string_lossy().to_string(),
+            steam_library: None,
+            executable_candidates: candidates,
+            size_bytes: None,
+            last_updated: None,
+            build_id: None,
+            needs_executable,
+            item_kind: "game".into(),
+            confidence: if needs_executable { "medium" } else { "high" }.into(),
+            version: installation.version.clone(),
+            publisher: None,
+            detection_source: "Epic Games Launcher (installations.jsonl)".into(),
+        });
+    }
+    if games.is_empty() && !eglv2_present {
+        return Err(legacy_error.unwrap_or_else(|| "Aucun jeu Epic Games installé.".into()));
     }
     games.sort_by_key(|game| game.name.to_ascii_lowercase());
     Ok(games)
@@ -5857,7 +5984,7 @@ fn scan_library(
                 provider: "Epic Games".into(),
                 status: "ok".into(),
                 found,
-                detail: "Manifestes .item locaux analysés".into(),
+                detail: "Manifestes Epic locaux analysés (.item et launcher eglv2)".into(),
             });
         }
         Err(error) => diagnostics.push(DiscoveryProviderDiagnostic {
@@ -9688,6 +9815,7 @@ async fn launch_game(
     enabled_mod_ids: Vec<String>,
     conflict_rules: Vec<LaunchConflictRule>,
     launcher_based: bool,
+    epic_launch: Option<bool>,
     on_event: Channel<DeploymentProgressEvent>,
 ) -> Result<LaunchGameResult, String> {
     let visual_runtime = visual_state.inner().clone();
@@ -9748,12 +9876,40 @@ async fn launch_game(
             return Err(error);
         }
     };
-    let associated_visual_applied = match visual_profiles::apply_associated_profile(
-        &app,
-        &visual_runtime,
-        &game_id,
-        &profile_id,
-    ) {
+    // Jeu Epic (Fortnite…) : lancement par le protocole officiel Epic — le
+    // binaire du jeu n'est jamais exécuté directement (authentification Epic,
+    // anti-triche). Sans installation Epic retrouvée, lancement direct inchangé.
+    let epic_installation = if epic_launch.unwrap_or(false) {
+        let found = epic_launcher::find_installation_for_executable(&executable);
+        if found.is_none() {
+            prepared.diagnostics.push(
+                "Installation Epic introuvable dans les données du launcher : lancement direct de l’exécutable."
+                    .into(),
+            );
+        }
+        found
+    } else {
+        None
+    };
+    // Lancé via Epic, le processus enfant est le gestionnaire de protocole :
+    // il se ferme aussitôt, la chaîne est donc toujours « avec launcher ».
+    let launcher_based = launcher_based || epic_installation.is_some();
+    // Avec un launcher intermédiaire, le processus enfant n'est PAS le jeu :
+    // appliquer ici puis restaurer à sa fermeture annulait le profil visuel en
+    // une seconde. Le profil est appliqué par la session dès que le processus
+    // final du jeu est détecté, et restauré à la fin réelle de la session.
+    let associated_visual = if launcher_based {
+        Ok(None)
+    } else {
+        visual_profiles::apply_associated_profile(&app, &visual_runtime, &game_id, &profile_id)
+    };
+    if launcher_based {
+        prepared.diagnostics.push(
+            "Profil visuel associé : appliqué dès que le jeu sera détecté, restauré à sa fermeture."
+                .into(),
+        );
+    }
+    let associated_visual_applied = match associated_visual {
         Ok(Some(result)) => {
             prepared.diagnostics.push(format!(
                 "Profil visuel {} appliqué via {}.",
@@ -9769,10 +9925,19 @@ async fn launch_game(
             false
         }
     };
-    let mut child = match Command::new(&executable)
-        .current_dir(executable.parent().unwrap_or_else(|| Path::new(".")))
-        .spawn()
-    {
+    let spawned = match epic_installation.as_ref() {
+        Some(installation) => {
+            prepared.diagnostics.push(format!(
+                "Lancement via Epic Games Launcher ({}) — le jeu sera détecté automatiquement au démarrage.",
+                installation.app_name
+            ));
+            open_protocol_uri(&installation.launch_uri())
+        }
+        None => Command::new(&executable)
+            .current_dir(executable.parent().unwrap_or_else(|| Path::new(".")))
+            .spawn(),
+    };
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
             if let Some(session) = prepared.session {
@@ -9884,6 +10049,12 @@ async fn launch_game(
             "unknown".into()
         },
         diagnostics: prepared.diagnostics,
+        launched_via: if epic_installation.is_some() {
+            "epic"
+        } else {
+            "direct"
+        }
+        .into(),
     })
 }
 
@@ -24212,6 +24383,7 @@ pub fn run() {
             visual_profiles::export_visual_profile,
             visual_profiles::import_visual_profile,
             visual_profiles::apply_visual_profile,
+            visual_profiles::apply_game_visual_profile,
             visual_profiles::preview_visual_profile,
             visual_profiles::confirm_visual_profile,
             visual_profiles::restore_visual_state,

@@ -210,6 +210,8 @@ struct VisualRuntimeState {
     active_profile_id: Option<String>,
     active_monitor_id: Option<String>,
     last_restoration: Option<String>,
+    /// Matrice couleur plein écran (saturation) actuellement posée par ZAILON.
+    color_effect_active: bool,
 }
 
 #[derive(Clone, Default)]
@@ -440,7 +442,7 @@ fn settings_are_extreme(settings: &VisualSettings) -> bool {
 
 fn actual_settings(settings: &VisualSettings) -> VisualSettings {
     VisualSettings {
-        saturation: 1.0,
+        saturation: settings.saturation.clamp(0.0, 2.0),
         vibrance: 0.0,
         brightness: settings.brightness.clamp(-0.2, 0.2),
         contrast: settings.contrast.clamp(0.75, 1.25),
@@ -766,6 +768,151 @@ mod windows_backend {
     }
 }
 
+/// Écart minimal pour considérer qu'une saturation diffère du neutre (1.0).
+const SATURATION_EPSILON: f64 = 0.005;
+
+fn saturation_changes(settings: &VisualSettings) -> bool {
+    (settings.saturation.clamp(0.0, 2.0) - 1.0).abs() > SATURATION_EPSILON
+}
+
+/// Matrice couleur 5×5 (convention ligne : `sortie = [r g b a 1] × M`, M[i][j] =
+/// contribution de l'entrée i à la sortie j) qui règle la saturation autour de la
+/// luminance Rec.709. 1.0 = identité, 0.0 = niveaux de gris, 2.0 = double.
+fn saturation_matrix(saturation: f64) -> [f32; 25] {
+    let saturation = saturation.clamp(0.0, 2.0);
+    let weights = [0.2126_f64, 0.7152, 0.0722];
+    let mut matrix = [0.0_f32; 25];
+    for input in 0..3 {
+        for output in 0..3 {
+            let identity = if input == output { saturation } else { 0.0 };
+            matrix[input * 5 + output] = ((1.0 - saturation) * weights[input] + identity) as f32;
+        }
+    }
+    matrix[3 * 5 + 3] = 1.0;
+    matrix[4 * 5 + 4] = 1.0;
+    matrix
+}
+
+/// Saturation appliquée à tout l'affichage via la matrice couleur plein écran
+/// de Windows (API Magnification, composition DWM). Aucun accès au processus du
+/// jeu, à sa mémoire ou à ses fichiers : c'est l'équivalent programmatique des
+/// filtres de couleur Windows. L'effet disparaît automatiquement si ZAILON se
+/// ferme (il appartient au processus ZAILON), ce qui en fait un réglage
+/// intrinsèquement récupérable.
+#[cfg(target_os = "windows")]
+mod color_effect {
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::time::Duration;
+    use windows_sys::Win32::UI::Magnification::{
+        MagInitialize, MagSetFullscreenColorEffect, MagUninitialize, MAGCOLOREFFECT,
+    };
+
+    enum Command {
+        Set([f32; 25], mpsc::Sender<Result<(), String>>),
+        Reset(mpsc::Sender<Result<(), String>>),
+    }
+
+    fn identity() -> [f32; 25] {
+        let mut matrix = [0.0_f32; 25];
+        for index in 0..5 {
+            matrix[index * 5 + index] = 1.0;
+        }
+        matrix
+    }
+
+    /// Un thread dédié possède l'initialisation Magnification : les appels
+    /// arrivent de threads Tauri variés, l'API reste ainsi toujours utilisée
+    /// depuis le même thread.
+    fn worker() -> &'static Mutex<mpsc::Sender<Command>> {
+        static WORKER: OnceLock<Mutex<mpsc::Sender<Command>>> = OnceLock::new();
+        WORKER.get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<Command>();
+            std::thread::Builder::new()
+                .name("zailon-color-effect".into())
+                .spawn(move || {
+                    let mut initialized = false;
+                    for command in receiver {
+                        match command {
+                            Command::Set(matrix, reply) => {
+                                if !initialized {
+                                    // SAFETY: appel Win32 sans paramètre.
+                                    if unsafe { MagInitialize() } == 0 {
+                                        let _ = reply.send(Err(
+                                            "Windows a refusé l’initialisation de la matrice couleur."
+                                                .into(),
+                                        ));
+                                        continue;
+                                    }
+                                    initialized = true;
+                                }
+                                let effect = MAGCOLOREFFECT { transform: matrix };
+                                // SAFETY: `effect` vit jusqu'à la fin de l'appel.
+                                let applied = unsafe { MagSetFullscreenColorEffect(&effect) } != 0;
+                                let _ = reply.send(if applied {
+                                    Ok(())
+                                } else {
+                                    Err("Windows a refusé la matrice couleur plein écran.".into())
+                                });
+                            }
+                            Command::Reset(reply) => {
+                                let mut result = Ok(());
+                                if initialized {
+                                    let effect = MAGCOLOREFFECT {
+                                        transform: identity(),
+                                    };
+                                    // SAFETY: `effect` vit jusqu'à la fin de l'appel.
+                                    if unsafe { MagSetFullscreenColorEffect(&effect) } == 0 {
+                                        result = Err(
+                                            "La matrice couleur n’a pas pu être remise à zéro."
+                                                .to_string(),
+                                        );
+                                    }
+                                    // SAFETY: appairé avec le MagInitialize réussi ci-dessus.
+                                    unsafe { MagUninitialize() };
+                                    initialized = false;
+                                }
+                                let _ = reply.send(result);
+                            }
+                        }
+                    }
+                })
+                .expect("color effect worker");
+            Mutex::new(sender)
+        })
+    }
+
+    fn send(build: impl FnOnce(mpsc::Sender<Result<(), String>>) -> Command) -> Result<(), String> {
+        let (reply, response) = mpsc::channel();
+        worker()
+            .lock()
+            .map_err(|_| "Matrice couleur indisponible.".to_string())?
+            .send(build(reply))
+            .map_err(|_| "Matrice couleur indisponible.".to_string())?;
+        response
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "La matrice couleur n’a pas répondu à temps.".to_string())?
+    }
+
+    pub fn set(matrix: [f32; 25]) -> Result<(), String> {
+        send(|reply| Command::Set(matrix, reply))
+    }
+
+    pub fn reset() -> Result<(), String> {
+        send(Command::Reset)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod color_effect {
+    pub fn set(_matrix: [f32; 25]) -> Result<(), String> {
+        Err("La matrice couleur est uniquement disponible sous Windows.".into())
+    }
+
+    pub fn reset() -> Result<(), String> {
+        Ok(())
+    }
+}
+
 fn display_by_id(display_id: Option<&str>) -> Result<VisualDisplayTarget, String> {
     let displays = windows_backend::detect_displays();
     match display_id {
@@ -789,22 +936,36 @@ fn restore_states(
         .ok()
         .and_then(|path| fs::read(path).ok())
         .and_then(|payload| serde_json::from_slice::<SavedEmergencyState>(&payload).ok());
-    let candidates = {
+    let (candidates, reset_color_effect) = {
         let state = runtime
             .0
             .lock()
             .map_err(|_| "État Visual Profiles indisponible.".to_string())?;
-        if state.originals.is_empty() {
+        let candidates = if state.originals.is_empty() {
             disk_state
                 .filter(|saved| saved.active)
                 .map(|saved| saved.states)
                 .unwrap_or_default()
         } else {
             state.originals.values().cloned().collect()
-        }
+        };
+        // La matrice couleur est globale : elle suit l'écran actif du profil.
+        let reset_color_effect = state.color_effect_active
+            && monitor_id.is_none_or(|target| state.active_monitor_id.as_deref() == Some(target));
+        (candidates, reset_color_effect)
     };
     let mut restored_ids = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut color_restored = false;
+    if reset_color_effect {
+        match color_effect::reset() {
+            Ok(()) => {
+                color_restored = true;
+                diagnostics.push("Saturation Windows remise à l’état d’origine.".into());
+            }
+            Err(error) => diagnostics.push(format!("Saturation non restaurée : {error}")),
+        }
+    }
     for original in candidates {
         if monitor_id.is_some_and(|target| target != original.monitor_id) {
             continue;
@@ -832,11 +993,19 @@ fn restore_states(
             state.originals.remove(monitor);
             state.pending_tokens.remove(monitor);
         }
-        if state.originals.is_empty() {
+        if color_restored {
+            state.color_effect_active = false;
+            if let Some(monitor) = state.active_monitor_id.clone() {
+                state.pending_tokens.remove(&monitor);
+            }
+        }
+        if state.originals.is_empty() && !state.color_effect_active {
             state.active_profile_id = None;
             state.active_monitor_id = None;
         }
-        let summary = if restored_ids.is_empty() {
+        let summary = if restored_ids.is_empty() && color_restored {
+            "Saturation restaurée.".to_string()
+        } else if restored_ids.is_empty() {
             "Aucune restauration confirmée.".to_string()
         } else {
             format!("{} écran(s) restauré(s).", restored_ids.len())
@@ -911,70 +1080,141 @@ fn apply_profile_inner(
             "Gamma Ramp est bloqué car Windows n’a pas confirmé que HDR est désactivé.".into(),
         );
     }
-    if !display.gamma_ramp_supported {
-        return Err("Le pilote ne confirme pas le support Gamma Ramp pour cet écran.".into());
-    }
     if automatic && settings_are_extreme(&profile.settings) {
         return Err(
             "Ce profil contient des valeurs fortes et doit être appliqué manuellement avec le compte à rebours de sécurité."
                 .into(),
         );
     }
-    let existing_original = runtime
+    let wants_saturation = saturation_changes(&profile.settings);
+    let (existing_original, color_effect_was_active) = runtime
         .0
         .lock()
-        .ok()
-        .and_then(|state| state.originals.get(&display.id).cloned());
+        .map(|state| {
+            (
+                state.originals.get(&display.id).cloned(),
+                state.color_effect_active,
+            )
+        })
+        .unwrap_or((None, false));
     let original_ramp = match existing_original.as_ref() {
-        Some(original) => original.original_ramp.clone(),
-        None => windows_backend::read_gamma(&display.device_name)?,
+        Some(original) => Some(original.original_ramp.clone()),
+        None if display.gamma_ramp_supported => {
+            Some(windows_backend::read_gamma(&display.device_name)?)
+        }
+        None => None,
     };
-    let transformed = transform_gamma_ramp(&original_ramp, &profile.settings);
-    if transformed == original_ramp {
+    let transformed = original_ramp
+        .as_ref()
+        .map(|original| transform_gamma_ramp(original, &profile.settings));
+    let wants_gamma = display.gamma_ramp_supported
+        && matches!((&original_ramp, &transformed), (Some(original), Some(target)) if original != target);
+    if !wants_gamma && !wants_saturation {
+        if !display.gamma_ramp_supported {
+            return Err("Le pilote ne confirme pas le support Gamma Ramp pour cet écran.".into());
+        }
         return Err(
-            "Ce profil ne contient aucun réglage applicable par le backend Gamma Ramp.".into(),
-        );
-    }
-    let original_state = existing_original.unwrap_or_else(|| SavedDisplayState {
-        monitor_id: display.id.clone(),
-        device_name: display.device_name.clone(),
-        original_ramp: original_ramp.clone(),
-        profile_id: profile.id.clone(),
-        applied_at: timestamp(),
-    });
-    {
-        let mut state = runtime
-            .0
-            .lock()
-            .map_err(|_| "État Visual Profiles indisponible.".to_string())?;
-        state.originals.insert(display.id.clone(), original_state);
-        state.active_profile_id = Some(profile.id.clone());
-        state.active_monitor_id = Some(display.id.clone());
-    }
-    persist_emergency_state(app, runtime)?;
-    if let Err(error) = windows_backend::write_gamma(&display.device_name, &transformed) {
-        let _ = restore_states(app, runtime, Some(&display.id));
-        return Err(error);
-    }
-    let verified = windows_backend::read_gamma(&display.device_name)?;
-    let desired_delta = transformed
-        .iter()
-        .zip(&verified)
-        .map(|(expected, actual)| expected.abs_diff(*actual) as u64)
-        .sum::<u64>()
-        / transformed.len() as u64;
-    let original_delta = original_ramp
-        .iter()
-        .zip(&verified)
-        .map(|(before, actual)| before.abs_diff(*actual) as u64)
-        .sum::<u64>()
-        / original_ramp.len() as u64;
-    if desired_delta > 4096 || original_delta == 0 {
-        let _ = restore_states(app, runtime, Some(&display.id));
-        return Err(
-            "Le pilote semble avoir ignoré la rampe. Les valeurs précédentes ont été restaurées."
+            "Ce profil ne contient aucun réglage applicable (luminosité, contraste, gamma, température, RGB ou saturation)."
                 .into(),
         );
+    }
+    let mut diagnostics: Vec<String> = Vec::new();
+    // Changement de profil : un réglage que le nouveau profil n'utilise plus est
+    // remis à l'origine (jamais de superposition avec l'ancien profil).
+    if !wants_gamma {
+        if let Some(original) = existing_original.as_ref() {
+            match windows_backend::write_gamma(&original.device_name, &original.original_ramp) {
+                Ok(()) => {
+                    if let Ok(mut state) = runtime.0.lock() {
+                        state.originals.remove(&display.id);
+                    }
+                    persist_emergency_state(app, runtime)?;
+                }
+                Err(error) => diagnostics.push(format!("Rampe précédente non restaurée : {error}")),
+            }
+        }
+    }
+    if !wants_saturation && color_effect_was_active {
+        match color_effect::reset() {
+            Ok(()) => {
+                if let Ok(mut state) = runtime.0.lock() {
+                    state.color_effect_active = false;
+                }
+            }
+            Err(error) => {
+                diagnostics.push(format!("Saturation précédente non restaurée : {error}"))
+            }
+        }
+    }
+    let mut gamma_applied = false;
+    if wants_gamma {
+        let original_ramp = original_ramp.expect("gamma checked above");
+        let transformed = transformed.expect("gamma checked above");
+        let original_state = existing_original.unwrap_or_else(|| SavedDisplayState {
+            monitor_id: display.id.clone(),
+            device_name: display.device_name.clone(),
+            original_ramp: original_ramp.clone(),
+            profile_id: profile.id.clone(),
+            applied_at: timestamp(),
+        });
+        {
+            let mut state = runtime
+                .0
+                .lock()
+                .map_err(|_| "État Visual Profiles indisponible.".to_string())?;
+            state.originals.insert(display.id.clone(), original_state);
+            state.active_profile_id = Some(profile.id.clone());
+            state.active_monitor_id = Some(display.id.clone());
+        }
+        persist_emergency_state(app, runtime)?;
+        if let Err(error) = windows_backend::write_gamma(&display.device_name, &transformed) {
+            let _ = restore_states(app, runtime, Some(&display.id));
+            return Err(error);
+        }
+        let verified = windows_backend::read_gamma(&display.device_name)?;
+        let desired_delta = transformed
+            .iter()
+            .zip(&verified)
+            .map(|(expected, actual)| expected.abs_diff(*actual) as u64)
+            .sum::<u64>()
+            / transformed.len() as u64;
+        let original_delta = original_ramp
+            .iter()
+            .zip(&verified)
+            .map(|(before, actual)| before.abs_diff(*actual) as u64)
+            .sum::<u64>()
+            / original_ramp.len() as u64;
+        if desired_delta > 4096 || original_delta == 0 {
+            let _ = restore_states(app, runtime, Some(&display.id));
+            return Err(
+                "Le pilote semble avoir ignoré la rampe. Les valeurs précédentes ont été restaurées."
+                    .into(),
+            );
+        }
+        gamma_applied = true;
+        diagnostics.push("Gamma Ramp appliqué puis relu depuis le pilote.".into());
+    }
+    let mut saturation_applied = false;
+    if wants_saturation {
+        match color_effect::set(saturation_matrix(profile.settings.saturation)) {
+            Ok(()) => {
+                let mut state = runtime
+                    .0
+                    .lock()
+                    .map_err(|_| "État Visual Profiles indisponible.".to_string())?;
+                state.color_effect_active = true;
+                state.active_profile_id = Some(profile.id.clone());
+                state.active_monitor_id = Some(display.id.clone());
+                saturation_applied = true;
+                diagnostics.push(
+                    "Saturation appliquée par la matrice couleur plein écran de Windows.".into(),
+                );
+            }
+            Err(error) if gamma_applied => {
+                diagnostics.push(format!("Saturation non appliquée : {error}"));
+            }
+            Err(error) => return Err(error),
+        }
     }
     let confirmation_required = !automatic && settings_are_extreme(&profile.settings);
     let confirmation_token = confirmation_required.then(|| unique_token("confirm"));
@@ -1006,27 +1246,35 @@ fn apply_profile_inner(
             }
         });
     }
-    let applied_settings = vec![
-        "brightness".into(),
-        "contrast".into(),
-        "gamma".into(),
-        "temperature".into(),
-        "red".into(),
-        "green".into(),
-        "blue".into(),
-    ];
-    let preview_only_settings = vec![
-        "saturation".into(),
-        "vibrance".into(),
-        "shadows".into(),
-        "highlights".into(),
-        "sharpness".into(),
-    ];
-    let diagnostics = vec![
-        "Gamma Ramp appliqué puis relu depuis le pilote.".into(),
-        "Saturation, vibrance, ombres, hautes lumières et netteté restent en aperçu : une LUT 1D ne peut pas les produire honnêtement.".into(),
-        "Aucun fichier de jeu, processus de jeu ou API graphique n’a été ouvert.".into(),
-    ];
+    let mut applied_settings: Vec<String> = Vec::new();
+    if gamma_applied {
+        applied_settings.extend(
+            [
+                "brightness",
+                "contrast",
+                "gamma",
+                "temperature",
+                "red",
+                "green",
+                "blue",
+            ]
+            .map(String::from),
+        );
+    }
+    if saturation_applied {
+        applied_settings.push("saturation".into());
+    }
+    let mut preview_only_settings: Vec<String> = Vec::new();
+    if !saturation_applied {
+        preview_only_settings.push("saturation".into());
+    }
+    preview_only_settings
+        .extend(["vibrance", "shadows", "highlights", "sharpness"].map(String::from));
+    diagnostics.push(
+        "Vibrance, ombres, hautes lumières et netteté restent en aperçu : ni la LUT 1D ni la matrice couleur ne peuvent les produire honnêtement.".into(),
+    );
+    diagnostics
+        .push("Aucun fichier de jeu, processus de jeu ou API graphique n’a été ouvert.".into());
     append_log(
         app,
         serde_json::json!({
@@ -1085,6 +1333,7 @@ pub fn visual_backend_report(
                 supports_hdr: false,
                 supports_automatic_restore: true,
                 supported_settings: vec![
+                    "saturation".into(),
                     "brightness".into(),
                     "contrast".into(),
                     "gamma".into(),
@@ -1097,6 +1346,7 @@ pub fn visual_backend_report(
                     "Microsoft déconseille cette API pour la calibration générale.".into(),
                     "Le pilote ou Windows peut remplacer la rampe à tout moment.".into(),
                     "Application interdite lorsque HDR est actif ou inconnu.".into(),
+                    "La saturation passe par la matrice couleur plein écran de Windows (API Magnification) : elle s’applique à tout l’écran, comme les filtres de couleur Windows.".into(),
                     "Le contrôle réellement distinct par écran n’est pas garanti par le pilote."
                         .into(),
                 ],
@@ -1636,6 +1886,20 @@ pub fn apply_associated_profile(
     apply_profile_inner(app, runtime, &profile, None, true).map(Some)
 }
 
+/// Application déclenchée par la session de jeu (processus final détecté, jeu
+/// lancé via Epic/Steam/launcher) : mode automatique, donc jamais de compte à
+/// rebours qui restaurerait l'écran en pleine partie. Les valeurs Gamma fortes
+/// restent refusées en automatique (politique de sécurité inchangée).
+#[tauri::command]
+pub fn apply_game_visual_profile(
+    app: AppHandle,
+    runtime: State<'_, VisualRuntime>,
+    game_id: String,
+    zailon_profile_id: String,
+) -> Result<Option<VisualApplyResult>, String> {
+    apply_associated_profile(&app, runtime.inner(), &game_id, &zailon_profile_id)
+}
+
 pub fn restore_for_shutdown(app: &AppHandle, runtime: &VisualRuntime) {
     let _ = restore_states(app, runtime, None);
 }
@@ -1714,6 +1978,46 @@ mod tests {
                 .windows(2)
                 .all(|values| values[0] <= values[1]));
         }
+    }
+
+    #[test]
+    fn neutral_saturation_matrix_is_identity_and_not_applied() {
+        let matrix = saturation_matrix(1.0);
+        for row in 0..5 {
+            for column in 0..5 {
+                let expected = if row == column { 1.0 } else { 0.0 };
+                assert!((matrix[row * 5 + column] - expected).abs() < 1e-6);
+            }
+        }
+        assert!(!saturation_changes(&VisualSettings::default()));
+    }
+
+    #[test]
+    fn saturation_matrix_preserves_grey_and_scales_colour() {
+        let apply = |matrix: &[f32; 25], rgb: [f32; 3]| -> [f32; 3] {
+            let input = [rgb[0], rgb[1], rgb[2], 1.0, 1.0];
+            let mut output = [0.0_f32; 3];
+            for (column, value) in output.iter_mut().enumerate() {
+                *value = (0..5)
+                    .map(|row| input[row] * matrix[row * 5 + column])
+                    .sum();
+            }
+            output
+        };
+        // Un gris reste gris quelle que soit la saturation (luminance conservée).
+        for saturation in [0.0, 0.5, 1.5, 2.0] {
+            let grey = apply(&saturation_matrix(saturation), [0.4, 0.4, 0.4]);
+            assert!(grey.iter().all(|value| (value - 0.4).abs() < 1e-5));
+        }
+        // Saturation 0 → niveaux de gris ; saturation > 1 → rouge plus intense.
+        let grey = apply(&saturation_matrix(0.0), [1.0, 0.0, 0.0]);
+        assert!((grey[0] - grey[1]).abs() < 1e-6 && (grey[1] - grey[2]).abs() < 1e-6);
+        let vivid = apply(&saturation_matrix(1.5), [0.8, 0.4, 0.4]);
+        assert!(vivid[0] > 0.8 && vivid[1] < 0.4);
+        let mut settings = VisualSettings::default();
+        settings.saturation = 1.3;
+        assert!(saturation_changes(&settings));
+        assert!((actual_settings(&settings).saturation - 1.3).abs() < 1e-9);
     }
 
     #[test]

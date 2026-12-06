@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.157.0] - 2026-12-06
+
+**Fortnite & Epic** : ZAILON retrouve les jeux du nouveau launcher Epic, lance Fortnite depuis Epic Games et applique le profil visuel une fois le jeu démarré, saturation comprise. Cette version regroupe aussi l’assistant mods unifié et les réparations Cyberpunk 2077.
+
 ### Added
 
 - **Assistant mods unifié, automatique ou manuel** : les actions « Analyser », « Nettoyer les doublons », « Purger », « Réparer les imports », « Réparer les racines Cyberpunk » et « Annuler » sont regroupées derrière un seul bouton. Le mode automatique récupère les plugins vérifiés, reconstruit les manifestes, corrige les racines sans collision et contrôle la carte virtuelle finale ; le mode manuel conserve chaque action séparée. L’assistant explique également la copie intelligente temporaire appliquée au lancement, avec sauvegarde et restauration des fichiers du jeu.
@@ -10,6 +14,13 @@
 
 - **Cyberpunk 2077 — paquets vides ACU, Audioware, NamedSaves et outils redscript** : le résolveur privilégie désormais la vraie racine interne (`red4ext/plugins`, `engine/tools`, etc.) plutôt qu’un dossier conteneur générique nommé `mods`. Au lancement ou depuis l’assistant, les plugins anciennement isolés sont récupérés uniquement après validation du chemin autorisé et de leur SHA-256, sans exécution par ZAILON. Un paquet contenant seulement des fichiers volontairement isolés n’empêche plus les autres mods valides de démarrer ; les exécutables d’outils qui ne sont pas explicitement autorisés restent isolés et non exécutés.
 - **Rapport de réparation des imports** : le compteur des fichiers replacés lit maintenant correctement les champs natifs au format camelCase au lieu d’afficher un résultat incorrect.
+- **Jeux Epic introuvables avec le nouveau launcher Epic** : la détection lit désormais aussi les installations du launcher Epic installé par utilisateur (`%LOCALAPPDATA%\com.epicgames.eglv2`), en plus des anciens manifestes. Fortnite et les autres jeux Epic récents sont retrouvés avec leur dossier et leur exécutable.
+- **Fortnite lancé depuis Epic Games** : ZAILON confie maintenant le lancement de Fortnite au launcher Epic (lien officiel, comme un raccourci Epic) au lieu d’exécuter le binaire directement, puis attend le vrai processus du jeu (`FortniteClient-Win64-Shipping`) pour suivre la session.
+- **Profil visuel annulé une seconde après le lancement** : pour un jeu lancé via un launcher (Epic, Frosty, FiveM…), le profil visuel associé n’est plus appliqué puis restauré à la fermeture du launcher. Il s’applique dès que le jeu est détecté et se restaure à la fermeture réelle du jeu, sans compte à rebours qui rétablirait l’écran en pleine partie.
+
+### Experimental
+
+- **Saturation réellement appliquée par les profils visuels** : le réglage Saturation n’était qu’un aperçu. Il est désormais appliqué à l’écran par la matrice couleur plein écran de Windows, en plus des réglages Gamma Ramp (luminosité, contraste, gamma, température, RGB). Aucun fichier, processus ou mémoire du jeu n’est touché ; l’effet est retiré à la restauration et disparaît automatiquement si ZAILON se ferme. Vibrance, ombres, hautes lumières et netteté restent en aperçu. Le rendu en plein écran exclusif et en HDR n’a pas encore été validé sur matériel.
 
 ## [1.156.0] - 2026-11-04
 

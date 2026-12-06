@@ -63,8 +63,29 @@ const FIVEM_ADAPTER: GameLaunchAdapter = {
   launchChainStages: ['FiveM', 'CitizenFX', 'Game'],
 }
 
+// Fortnite (Epic) : ZAILON confie le lancement au launcher Epic (protocole
+// officiel com.epicgames.launcher://) — FortniteLauncher/Bootstrapper ne sont
+// que des étapes. Le processus final est le client Shipping (variantes EAC/BE
+// selon l'anti-triche actif). Fenêtre large : Epic peut d'abord se mettre à
+// jour ou demander la connexion. UEFN (UnrealEditorFortnite) n'est pas le jeu.
+const FORTNITE_ADAPTER: GameLaunchAdapter = {
+  launchBehavior: 'ExternalLauncher',
+  launcherExecutable: 'FortniteLauncher.exe',
+  launcherExecutableCandidates: ['FortniteLauncher.exe', 'FortniteBootstrapper.exe', 'EpicGamesLauncher.exe'],
+  gameExecutableCandidates: [
+    'FortniteClient-Win64-Shipping.exe',
+    'FortniteClient-Win64-Shipping_EAC_EOS.exe',
+    'FortniteClient-Win64-Shipping_EAC.exe',
+    'FortniteClient-Win64-Shipping_BE.exe',
+  ],
+  reattachWindowSeconds: 240,
+  endGraceSeconds: 10,
+  launchChainStages: ['Epic', 'FortniteLauncher', 'Game'],
+}
+
 export function defaultAdapterFor(name: string): GameLaunchAdapter {
   const lower = name.toLocaleLowerCase()
+  if (lower.includes('fortnite')) return FORTNITE_ADAPTER
   if (lower.includes('neverness')) return NTE_ADAPTER
   if (lower.includes('cyberpunk')) return CYBERPUNK_ADAPTER
   if (lower.includes('fivem')) return FIVEM_ADAPTER

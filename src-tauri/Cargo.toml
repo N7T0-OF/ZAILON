@@ -1,6 +1,6 @@
 [package]
 name = "zailon"
-version = "1.156.0"
+version = "1.157.0"
 description = "Universal Mod Launcher"
 authors = ["N7T0-OF"]
 license = "MIT"
@@ -53,5 +53,6 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_ColorSystem",
+  "Win32_UI_Magnification",
   "Win32_UI_WindowsAndMessaging",
 ] }

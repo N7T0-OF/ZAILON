@@ -71,6 +71,9 @@ const RECOVERY_GRACE_MS = 20_000
  * permet de restaurer l'état système quand la session prioritaire change sans
  * association (jamais de profil d'un autre jeu laissé actif). Non persisté. */
 let lastVisualAppliedGameId: string | undefined
+// Dernier échec visuel signalé (jeu + message) : évite de répéter la notice à
+// chaque arbitrage (Alt+Tab, transitions de session).
+let lastVisualErrorKey: string | undefined
 const asError = (error: unknown) => error instanceof Error ? error.message : String(error)
 const gameNameFromPath = (path: string) => path.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') || 'New game'
 const normalizedPath = (path?: string) => (path || '').trim().replace(/\//g, '\\').toLocaleLowerCase()
@@ -2237,7 +2240,13 @@ export const useStore = create<Store>()(persist((set, get) => ({
           return
         }
       } else {
-        const result = await native.launchGame(executablePath, game.id, game.name, resolved.rootPath || knownRoot, profile.id, profile.name, enabledMods.length, stagedModIds, profile.conflictRules || [], isLauncherBased(adapterFor(game)), progress => set({ launchProgress: progress }))
+        // Jeu Epic dont le processus final est connu (Fortnite…) : le lancement
+        // passe par le launcher Epic (authentification + anti-triche), puis la
+        // session attend le vrai jeu. Sans processus final connu, ZAILON ne
+        // pourrait pas suivre le jeu : lancement direct inchangé.
+        const launchAdapter = adapterFor(game)
+        const epicLaunch = resolved.platform === 'epic' && launchAdapter.gameExecutableCandidates.length > 0
+        const result = await native.launchGame(executablePath, game.id, game.name, resolved.rootPath || knownRoot, profile.id, profile.name, enabledMods.length, stagedModIds, profile.conflictRules || [], isLauncherBased(launchAdapter), progress => set({ launchProgress: progress }), epicLaunch)
         // Performance+ §40 (feature removal §57) : avec l'add-on, la priorité du
         // mode du jeu est RÉELLEMENT appliquée au processus. Sans lui, la
         // priorité reste une valeur affichée, jamais appliquée à l'OS.
@@ -2254,7 +2263,9 @@ export const useStore = create<Store>()(persist((set, get) => ({
           playStartTime: Date.now(),
           sessionTime: 0,
           games: current.games.map(item => item.id !== game.id ? item : { ...item, installedMods: item.installedMods.map(mod => enabledMods.some(enabled => enabled.id === mod.id) && mod.storage === 'staged' ? { ...mod, deploymentStatus: 'runtime-visible' } : mod) }),
-          notice: `${game.name} lancé${options?.withoutMods ? ' sans mods' : ''} (PID ${result.pid}) après vérification de ${result.deployedFiles} fichier(s) via ${result.deploymentBackend}.`,
+          notice: result.launchedVia === 'epic'
+            ? `${game.name} : lancement confié à Epic Games. ZAILON attend le jeu et appliquera le profil visuel dès qu’il sera détecté.`
+            : `${game.name} lancé${options?.withoutMods ? ' sans mods' : ''} (PID ${result.pid}) après vérification de ${result.deployedFiles} fichier(s) via ${result.deploymentBackend}.`,
         }))
         get().beginSession(game.id, profile.id)
       }
@@ -3075,8 +3086,18 @@ export const useStore = create<Store>()(persist((set, get) => ({
     }
     const visualProfileId = await native.visualProfiles.association(game.id, profile.id).catch(() => null)
     if (visualProfileId) {
-      await native.visualProfiles.apply(visualProfileId).catch(() => undefined)
-      lastVisualAppliedGameId = game.id
+      // Mode automatique (session de jeu) : aucun compte à rebours de 15 s qui
+      // restaurerait l'écran en pleine partie ; saturation incluse.
+      const applied = await native.visualProfiles.applyForGame(game.id, profile.id).then(() => true).catch(error => {
+        const message = asError(error)
+        if (lastVisualErrorKey !== `${game.id}:${message}`) {
+          lastVisualErrorKey = `${game.id}:${message}`
+          get().recordNotice(`${game.name} : profil visuel non appliqué — ${message}`)
+        }
+        return false
+      })
+      if (applied) lastVisualErrorKey = undefined
+      if (applied) lastVisualAppliedGameId = game.id
     } else if (lastVisualAppliedGameId && lastVisualAppliedGameId !== game.id) {
       // La session prioritaire n'a pas d'association mais un autre jeu avait
       // appliqué un profil → restaurer pour ne jamais superposer deux profils.

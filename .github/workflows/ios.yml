@@ -12,7 +12,7 @@ jobs:
   ios:
     # Enable only after adding the Apple signing secrets described in docs/IOS_SIGNING.md.
     if: vars.IOS_RELEASE_ENABLED == 'true'
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       IOS_CERTIFICATE: ${{ secrets.IOS_CERTIFICATE }}
       IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
